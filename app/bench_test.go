@@ -54,7 +54,7 @@ func randomPublicIPs(n int, seed uint64) []string {
 
 func newBenchRequest(ip string) *http.Request {
 	req, _ := http.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("X-Forwarded-For", ip+", 10.0.0.1")
+	req.Header.Set("X-Forwarded-For", ip)
 	req.Header.Set("X-Forwarded-Host", "example.com")
 	return req
 }

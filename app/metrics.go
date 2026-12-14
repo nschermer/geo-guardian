@@ -138,6 +138,34 @@ func writeSyncMapMetrics(buf *bytes.Buffer, sm *boundedSyncMap, help, metricType
 	}
 }
 
+// writeBlocklistMetrics writes one series per configured list. The list name
+// comes from the configuration, so the label cardinality is bounded.
+func writeBlocklistMetrics(buf *bytes.Buffer, lists []*Blocklist) {
+	if len(lists) == 0 {
+		return
+	}
+	series := []struct {
+		name, help, typ string
+		value           func(*Blocklist) int64
+	}{
+		{"blocklist_entries", "Number of entries in the loaded blocklist", "gauge",
+			func(b *Blocklist) int64 { return int64(b.Entries()) }},
+		{"blocklist_last_success_timestamp_seconds", "Unix time of the last successful blocklist refresh, 0 if never", "gauge",
+			func(b *Blocklist) int64 { return b.lastSuccess.Load() }},
+		{"blocklist_fetch_errors_total", "Counter of failed blocklist refreshes", "counter",
+			func(b *Blocklist) int64 { return b.fetchErrors.Load() }},
+		{"blocked_blocklist_total", "Counter of requests blocked per blocklist", "counter",
+			func(b *Blocklist) int64 { return b.blocked.Load() }},
+	}
+	for _, s := range series {
+		fmt.Fprintf(buf, "# HELP %s %s\n# TYPE %s %s\n", s.name, s.help, s.name, s.typ)
+		for _, b := range lists {
+			fmt.Fprintf(buf, "%s{list=\"%s\"} %d\n", s.name, labelValueEscaper.Replace(b.name), s.value(b))
+		}
+		buf.WriteByte('\n')
+	}
+}
+
 func metricsHandler(w http.ResponseWriter, r *http.Request) {
 	internal, cacheHits, cacheMisses, geoipNodeCount, geoipBuildEpoch := metrics.GetStats()
 
@@ -168,6 +196,8 @@ func metricsHandler(w http.ResponseWriter, r *http.Request) {
 	writeSyncMapMetrics(&buf, &metrics.blockedPerCountry, "Counter of requests blocked per country", "counter", "blocked_country_total", "country")
 	writeSyncMapMetrics(&buf, &metrics.allowedPerHost, "Counter of requests accepted per host", "counter", "accepted_host_total", "host")
 	writeSyncMapMetrics(&buf, &metrics.blockedPerHost, "Counter of requests blocked per host", "counter", "blocked_host_total", "host")
+
+	writeBlocklistMetrics(&buf, blocklists)
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.Write(buf.Bytes())

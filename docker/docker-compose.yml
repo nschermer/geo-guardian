@@ -34,5 +34,7 @@ services:
     environment:
       GEOIP2_DB: /usr/share/GeoIP/GeoLite2-Country.mmdb
       ACCEPT_COUNTRY_CODES: NL,BE,LU
+      # Optional: also deny addresses on public blocklists
+      # BLOCKLIST_URLS: https://iplists.firehol.org/files/firehol_level1.netset
     volumes:
       - "geoipupdate_data:/usr/share/GeoIP:ro"

@@ -67,6 +67,7 @@ var (
 	blockCountryCodes   map[string]bool
 	acceptEuropeanUnion bool
 	trustedProxyCount   int
+	blocklists          []*Blocklist
 	verboseLogging      bool
 	version             = "dev"
 	buildDate           = "unknown"
@@ -375,8 +376,23 @@ func indexHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Skip GeoIP lookup only when no country codes or EU acceptance or block list are configured
+	// Blocklists override the country rules below, so a listed address is
+	// denied even when its country is allowed.
+	if list := matchBlocklist(ipAddress); list != nil {
+		list.blocked.Add(1)
+		denyResponse(w, "", requestedHost)
+		logDecision("block", ipAddressStr, "", requestedHost, "blocklist:"+list.name)
+		return
+	}
+
+	// Skip GeoIP lookup when no country codes or EU acceptance or block list are configured
 	if len(countryCodes) == 0 && !acceptEuropeanUnion && len(blockCountryCodes) == 0 {
+		if len(blocklists) > 0 {
+			// Blocklist-only mode: everything not listed is allowed.
+			allowResponse(w, "", requestedHost)
+			logDecision("allow", ipAddressStr, "", requestedHost, "not_in_blocklist")
+			return
+		}
 		denyResponse(w, "", requestedHost)
 		logDecision("block", ipAddressStr, "", requestedHost, "no_rules_configured")
 		return
@@ -498,6 +514,28 @@ func parseBlockCountryCodes(countryCodesStr string) error {
 	return err
 }
 
+// startBlocklists loads every list concurrently, then keeps them refreshed.
+func startBlocklists(ctx context.Context, lists []*Blocklist, interval time.Duration, required bool) {
+	var wg sync.WaitGroup
+	for _, b := range lists {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			logger.Printf("Loading blocklist %s from %s\n", b.name, b.describe())
+			if err := b.Refresh(ctx); err != nil {
+				if required {
+					logger.Fatalf("Error loading blocklist %s: %v\n", b.name, sanitizeLog(err.Error()))
+				}
+				logger.Printf("Error loading blocklist %s, will retry: %v\n", b.name, sanitizeLog(err.Error()))
+			}
+		}()
+	}
+	wg.Wait()
+	for _, b := range lists {
+		go b.run(ctx, interval)
+	}
+}
+
 func parseBoolEnv(key string) bool {
 	value := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
 	return value == "1" || value == "true" || value == "t" || value == "yes" || value == "y" || value == "on"
@@ -534,6 +572,9 @@ func main() {
 		hostAddr = ":80"
 	}
 
+	blocklistsStr := os.Getenv("BLOCKLIST_URLS")
+	blocklistRequired := parseBoolEnv("BLOCKLIST_REQUIRED")
+
 	verboseLogging = parseBoolEnv("VERBOSE")
 
 	logger.Printf("Geo Guardian version %s (%s)", version, buildDate)
@@ -551,17 +592,28 @@ func main() {
 		logger.Fatal("BLOCK_COUNTRY_CODES cannot be used with ACCEPT_COUNTRY_CODES or ACCEPT_EUROPEAN_UNION")
 	}
 
-	if countryCodesStr == "" && !acceptEuropeanUnion && blockCountryCodesStr == "" {
-		logger.Println("Warning: No country filtering configured (ACCEPT_COUNTRY_CODES, ACCEPT_EUROPEAN_UNION, or BLOCK_COUNTRY_CODES)")
+	blocklistInterval, err := parseBlocklistInterval(os.Getenv("BLOCKLIST_REFRESH_INTERVAL"))
+	if err != nil {
+		logger.Fatalf("Error parsing BLOCKLIST_REFRESH_INTERVAL: %v\n", err)
+	}
+	if blocklists, err = parseBlocklistSources(blocklistsStr); err != nil {
+		logger.Fatalf("Error parsing BLOCKLIST_URLS: %v\n", err)
 	}
 
-	// Validate GEOIP2_DB path
-	if geoip2DBPath == "" {
-		logger.Fatal("GEOIP2_DB environment variable is not set")
+	hasCountryRules := countryCodesStr != "" || acceptEuropeanUnion || blockCountryCodesStr != ""
+	if !hasCountryRules && len(blocklists) == 0 {
+		logger.Println("Warning: No filtering configured (ACCEPT_COUNTRY_CODES, ACCEPT_EUROPEAN_UNION, BLOCK_COUNTRY_CODES, or BLOCKLIST_URLS)")
 	}
 
-	if _, err := os.Stat(geoip2DBPath); os.IsNotExist(err) {
-		logger.Fatalf("GeoIP2 database file not found: %s\n", geoip2DBPath)
+	// The GeoIP database is only optional when blocklists are the only rules.
+	needGeoIP := geoip2DBPath != "" || hasCountryRules || len(blocklists) == 0
+	if needGeoIP {
+		if geoip2DBPath == "" {
+			logger.Fatal("GEOIP2_DB environment variable is not set")
+		}
+		if _, err := os.Stat(geoip2DBPath); os.IsNotExist(err) {
+			logger.Fatalf("GeoIP2 database file not found: %s\n", geoip2DBPath)
+		}
 	}
 
 	// Parse configuration
@@ -582,16 +634,27 @@ func main() {
 	}
 
 	// Initialize and load GeoIP database
-	geoipDB = newGeoIPDB(geoip2DBPath)
-	if err := geoipDB.Load(); err != nil {
-		logger.Fatalf("Error loading GeoIP database: %v\n", err)
+	if needGeoIP {
+		geoipDB = newGeoIPDB(geoip2DBPath)
+		if err := geoipDB.Load(); err != nil {
+			logger.Fatalf("Error loading GeoIP database: %v\n", err)
+		}
+		defer geoipDB.Close()
+	} else {
+		logger.Println("No GEOIP2_DB set: only blocklists are used")
 	}
-	defer geoipDB.Close()
 
-	// Start periodic reload in background
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go reloadGeoIPPeriodically(ctx)
+
+	// Load blocklists before serving. A list that fails to load is retried in
+	// the background unless BLOCKLIST_REQUIRED is set.
+	startBlocklists(ctx, blocklists, blocklistInterval, blocklistRequired)
+
+	// Start periodic reload in background
+	if geoipDB != nil {
+		go reloadGeoIPPeriodically(ctx)
+	}
 
 	// Setup HTTP server
 	mux := http.NewServeMux()

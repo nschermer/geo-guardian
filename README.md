@@ -6,9 +6,10 @@ This container is intended for use as a **ForwardAuth middleware in Traefik**, e
 
 ## 🎯 Overview
 
-This service provides IP-based access control using GeoIP lookups and local IP allowlisting. It checks incoming requests against:
+This service provides IP-based access control using GeoIP lookups, IP blocklists and local IP allowlisting. It checks incoming requests against:
 1. 🏠 Local IP ranges (configurable)
-2. 🌍 Country codes (configurable)
+2. 🚫 IP blocklists such as Spamhaus DROP or FireHOL (optional)
+3. 🌍 Country codes (configurable)
 
 Requests are allowed, or blocked, if they match either criteria.
 
@@ -26,7 +27,7 @@ Requests are allowed, or blocked, if they match either criteria.
 
 ### 🔄 **Automated Database Updates**
 - **Easy to keep up-to-date** using MaxMind's official update tools.
-- The service checks the database file for modifications every 15 minutes and will hot-reload the database when a new version is detected (no restarts needed). The service itself does not download database updates.
+- The service checks the database file for modifications every 15 minutes and will hot-reload the database when a new version is detected (no restarts needed). The service itself does not download GeoIP database updates (blocklists, if configured, are the only thing it downloads).
 - Use MaxMind's `geoipupdate` utility (or another external mechanism) to perform the actual database downloads and replacements; this service will automatically pick up updated files.
 
 ### 📊 **Built-in Observability**
@@ -44,15 +45,32 @@ Requests are allowed, or blocked, if they match either criteria.
 - 🌐 **EU support** with single flag for all European Union countries
 - 📈 **Prometheus metrics** for monitoring and alerting
 - 🎨 **Flexible blocking** - allowlist or blocklist modes
+- 🚫 **IP blocklists** - Spamhaus DROP, FireHOL and any other list of IPs or CIDR ranges, refreshed automatically
 
 ## 🗄️ GeoIP Database
 
 This service is designed to run with the free MaxMind GeoLite2 Country database. Download and update instructions are available in MaxMind's documentation: https://support.maxmind.com/knowledge-base/articles/download-and-update-maxmind-databases
 You will need a (free) MaxMind account to obtain an account ID and license key before downloading the database.
 
+## 🚫 IP Blocklists
+
+Set `BLOCKLIST_URLS` to deny addresses that appear on public blocklists. Each list is a plain text file with one IP address or CIDR prefix per line (IPv4 and IPv6), or the JSON lines format Spamhaus uses. `#` and `;` comments are ignored.
+
+```bash
+BLOCKLIST_URLS=https://www.spamhaus.org/drop/drop_v4.json,https://www.spamhaus.org/drop/drop_v6.json,https://iplists.firehol.org/files/firehol_level1.netset
+```
+
+- **Order of checks:** local networks (`LOCAL_IPS`) are allowed first, then blocklists are checked, then the country rules. A listed address is denied even if its country is allowed.
+- **Blocklist-only mode:** if no country rules are configured, every address that is not on a blocklist is allowed, and `GEOIP2_DB` is optional.
+- **Sources:** an `http(s)://` URL, or a path to a local file (for example one that another container keeps up to date). Local files are re-read when they change, like the GeoIP database. Prefix an entry with `name=` to choose the name used in logs and metrics, e.g. `drop=https://www.spamhaus.org/drop/drop_v4.json`. Otherwise the last element of the path is used.
+- **Refreshing:** URLs are downloaded at startup and then every `BLOCKLIST_REFRESH_INTERVAL` (default `24h`, minimum `1h`) using `ETag`/`If-Modified-Since`, so unchanged lists cost almost nothing. Please follow your provider's terms: Spamhaus asks for [no more than one download per hour to one per day](https://www.spamhaus.org/faq/section/Spamhaus%C2%A0DROP) and blocks clients that fetch too often.
+- **Failures:** if a download fails, or returns something that is not a blocklist (an empty file, an HTML error page), the previous copy stays in use and the download is retried with backoff. If the very first download fails the service still starts, with that list empty, unless `BLOCKLIST_REQUIRED=true`.
+- **Egress:** this is the only feature in which Geo Guardian makes outbound connections. If you don't want that, point `BLOCKLIST_URLS` at local files instead.
+- **Note on FireHOL:** `firehol_level1` also contains bogon and reserved ranges (private ranges, multicast). Addresses in `LOCAL_IPS` are allowed before the blocklists are checked, so your internal clients are not affected.
+
 ## ⚙️ Environment Variables
 
-- `GEOIP2_DB` (required): Path to GeoIP2 database file (e.g., `/data/GeoLite2-Country.mmdb`)
+- `GEOIP2_DB` (required unless only `BLOCKLIST_URLS` is configured): Path to GeoIP2 database file (e.g., `/data/GeoLite2-Country.mmdb`)
 - `HOST_ADDR` (optional): Server host address to listen on
   - Default: `:80`
 - `LOCAL_IPS` (optional): Comma-separated list of local IP ranges in CIDR notation
@@ -65,6 +83,11 @@ You will need a (free) MaxMind account to obtain an account ID and license key b
 - `BLOCK_COUNTRY_CODES` (optional): Comma-separated list of blocked country codes (ISO 3166-1 alpha-2)
   - Example: `CN,RU,US`
   - Cannot be used with `ACCEPT_COUNTRY_CODES` or `ACCEPT_EUROPEAN_UNION` (mutually exclusive)
+- `BLOCKLIST_URLS` (optional): Comma-separated list of blocklist URLs or file paths, each optionally prefixed with `name=`; see [IP Blocklists](#-ip-blocklists)
+- `BLOCKLIST_REFRESH_INTERVAL` (optional): How often blocklist URLs are downloaded again, as a Go duration (`6h`, `90m`). Values below `1h` are raised to `1h`
+  - Default: `24h`
+- `BLOCKLIST_REQUIRED` (optional): When truthy, exit at startup if a blocklist cannot be loaded instead of retrying in the background
+  - Default: `false`
 - `VERBOSE` (optional): Enables verbose logging of allowed and blocked requests
   - Default: `false`
 
@@ -130,7 +153,7 @@ The tool prints mean, median, p99, min, and max latencies for the successful req
 
 ### `GET /`
 
-Checks if the client IP is allowed based on configured rules.
+Checks if the client IP is allowed based on configured rules (local networks, blocklists, country rules).
 
 **Request Headers:**
 - `X-Forwarded-For`: Proxy chain set by Traefik (required); see [Client IP detection](#-client-ip-detection)
@@ -167,6 +190,10 @@ Exposes Prometheus-compatible metrics for monitoring.
   - `blocked_country_total` - Counter of requests blocked per country (only if non-empty)
   - `accepted_host_total` - Counter of requests accepted per host (only if non-empty)
   - `blocked_host_total` - Counter of requests blocked per host (only if non-empty)
+  - `blocklist_entries{list}` - Number of entries in each loaded blocklist
+  - `blocklist_last_success_timestamp_seconds{list}` - Unix time of the last successful refresh (alert on this going stale)
+  - `blocklist_fetch_errors_total{list}` - Counter of failed refreshes
+  - `blocked_blocklist_total{list}` - Counter of requests blocked per blocklist
 
 This endpoint can be scraped by **Prometheus**, **Victoria Metrics**, or any Prometheus-compatible monitoring system.
 
