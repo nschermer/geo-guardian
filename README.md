@@ -57,7 +57,11 @@ You will need a (free) MaxMind account to obtain an account ID and license key b
 Set `BLOCKLIST_URLS` to deny addresses that appear on public blocklists. Each list is a plain text file with one IP address or CIDR prefix per line (IPv4 and IPv6), or the JSON lines format Spamhaus uses. `#` and `;` comments are ignored.
 
 ```bash
-BLOCKLIST_URLS=https://www.spamhaus.org/drop/drop_v4.json,https://www.spamhaus.org/drop/drop_v6.json,https://iplists.firehol.org/files/firehol_level1.netset
+# Other lists you can use (comma-separated, alone or together with level1):
+#   https://www.spamhaus.org/drop/drop_v4.json
+#   https://www.spamhaus.org/drop/drop_v6.json
+#   https://iplists.firehol.org/files/firehol_level2.netset
+BLOCKLIST_URLS=https://iplists.firehol.org/files/firehol_level1.netset
 ```
 
 - **Order of checks:** local networks (`LOCAL_IPS`) are allowed first, then blocklists are checked, then the country rules. A listed address is denied even if its country is allowed.
